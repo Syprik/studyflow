@@ -3256,6 +3256,7 @@
     function studyFlowPushIssueText(reason) {
       const messages = {
         unsupported: 'этот браузер не поддерживает Web Push; локальные уведомления продолжат работать',
+        sw_unavailable: 'сервис уведомлений ещё загружается или отключён; локальные уведомления продолжат работать',
         ios_install_required: 'на iPhone для фоновых пушей откройте StudyFlow с иконки, добавленной на экран «Домой»',
         login_required: 'для уведомлений при закрытом приложении сначала войдите в аккаунт StudyFlow',
         permission_required: 'разрешите системные уведомления в настройках браузера',
@@ -3289,6 +3290,18 @@
       if (error) throw error;
     }
 
+    async function getReadyServiceWorkerRegistration(timeoutMs = 3500) {
+      if (!('serviceWorker' in navigator)) return null;
+      const existing = await navigator.serviceWorker.getRegistration().catch(() => null);
+      if (existing && (existing.active || existing.installing || existing.waiting)) {
+        return await Promise.race([
+          navigator.serviceWorker.ready,
+          new Promise(resolve => setTimeout(() => resolve(existing), timeoutMs))
+        ]);
+      }
+      return null;
+    }
+
     async function ensureStudyFlowPushSubscription() {
       if (!window.isSecureContext) return { ok: false, reason: 'secure_context' };
       if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
@@ -3308,9 +3321,9 @@
       const user = userData && userData.user;
       if (!user) return { ok: false, reason: 'login_required' };
 
-      const registration = await navigator.serviceWorker.ready;
+      const registration = await getReadyServiceWorkerRegistration();
       if (!registration || !registration.pushManager) {
-        return { ok: false, reason: 'unsupported' };
+        return { ok: false, reason: 'sw_unavailable' };
       }
 
       const applicationServerKey = pushBase64UrlToUint8Array(VAPID_PUBLIC_KEY);
@@ -3351,19 +3364,20 @@
       return { ok: true, created: createdHere };
     }
 
-    // На повторном входе обновляем запись существующей подписки, но не создаём
-    // новую без явного действия пользователя в настройках уведомлений.
+    // После входа синхронизируем Web Push с настройками: если разрешение уже выдано,
+    // восстанавливаем подписку (в т.ч. после повторного входа); если пуши выключены — чистим её.
     async function refreshExistingStudyFlowPushSubscription() {
-      if (!state.notif || !state.lessonNotif || state.syncMode === 'manual' || !sbClient) return;
+      if (!sbClient) return;
       try {
-        if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
-        const { data, error } = await sbClient.auth.getUser();
-        if (error || !data?.user) return;
-        const registration = await navigator.serviceWorker.ready;
-        const subscription = await registration.pushManager.getSubscription();
-        if (subscription) await persistStudyFlowPushSubscription(subscription, data.user.id);
+        if (!state.notif || !state.lessonNotif || state.syncMode === 'manual') {
+          await removeStudyFlowPushSubscription();
+          return;
+        }
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          await ensureStudyFlowPushSubscription();
+        }
       } catch (error) {
-        console.warn('[Push] existing subscription refresh failed:', error);
+        console.warn('[Push] subscription sync after auth failed:', error);
       }
     }
 
@@ -3554,6 +3568,9 @@
       if (c.ep_done !== undefined) state.doneTotal = Math.max(0, toInt(c.ep_done, 0));
       if (c.ep_notif !== undefined) state.notif = c.ep_notif === 'true';
       if (c.ep_lesson_notif !== undefined) state.lessonNotif = c.ep_lesson_notif !== 'false';
+      if (typeof Notification !== 'undefined' && Notification.permission !== 'granted' && state.notif) {
+        state.notif = false;
+      }
       if (c.ep_welcomescreen !== undefined) state.welcomeShown = c.ep_welcomescreen === 'true';
       if (c.ep_autoarchive !== undefined) state.autoArchive = c.ep_autoarchive !== 'false';
       if (c.ep_ai_disabled !== undefined) state.aiDisabled = c.ep_ai_disabled === 'true';
@@ -3590,6 +3607,9 @@
       loadSchedDay();
       fillSubjects($('addSubj'), $('addSubjOther'), $('addDay').value, $('addSubj').value);
       checkAIAvailability();
+      if (!state.notif || !state.lessonNotif) {
+        removeStudyFlowPushSubscription().catch(err => console.warn('[Push] cloud sync cleanup failed:', err));
+      }
     }
 
     function loadFromCloud(userId, showNotify = true, force = false) {
@@ -4197,9 +4217,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
     const TAB_TITLES = {
       overview: 'Обзор и статистика',
       schedule: 'Школьный график',
-      add: 'Новое задание',
-      tasks: 'План работы',
-      archive: 'Архив заданий'
+      tasks: 'План работы'
     };
 
     function resetCapsuleTitleImmediate(text = 'studyflow') {
@@ -4463,6 +4481,11 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
           showToast('не удалось подключить фоновые пуши: ' + (error.message || 'ошибка Supabase'), '!');
         }
       } else {
+        try {
+          await removeStudyFlowPushSubscription();
+        } catch (error) {
+          console.warn('[Push] unsubscribe after disabling lesson pushes failed:', error);
+        }
         showToast('пуши по урокам выключены');
       }
     }
@@ -5728,6 +5751,10 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
       } catch (e) {}
     }
 
+    function fmtColonTimeSec(totalMin) {
+      return `${pad(Math.floor(totalMin / 60))}:${pad(totalMin % 60)}:00`;
+    }
+
     function checkLessonNotifications(now = new Date()) {
       if (!isLessonNotifActive()) return null;
       const wd = now.getDay();
@@ -5748,7 +5775,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
         const minsLeft = current.endMin - nowMin;
         if (LESSON_NOTIF_THRESHOLDS.includes(minsLeft)) {
           const next = timed.find(e => e.startMin >= current.endMin);
-          const key = `${todayStr}|end|${current.startMin}|${current.endMin}|${minsLeft}|${current.name}`;
+          const key = `${todayStr}|lesson_end|${fmtColonTimeSec(current.startMin)}|${fmtColonTimeSec(current.endMin)}|${minsLeft}|${current.name}`;
           if (!sent.has(key)) {
             event = {
               key,
@@ -5766,7 +5793,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
         if (next) {
           const minsIn = next.startMin - nowMin;
           if (LESSON_NOTIF_THRESHOLDS.includes(minsIn)) {
-            const key = `${todayStr}|start|${next.startMin}|${next.endMin}|${minsIn}|${next.name}`;
+            const key = `${todayStr}|lesson_start|${fmtColonTimeSec(next.startMin)}|${fmtColonTimeSec(next.endMin)}|${minsIn}|${next.name}`;
             if (!sent.has(key)) {
               event = {
                 key,
@@ -8541,7 +8568,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
       restoreSettingsFooter();
     }
 
-    function changeSyncMode(mode) {
+    async function changeSyncMode(mode) {
       if (!['auto', 'cloud', 'local', 'manual'].includes(mode)) return;
       state.syncMode = mode;
       writeRaw('ep_sync_mode', mode);
@@ -8558,7 +8585,12 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
         });
       }
       if (isAuthenticated && mode !== 'manual') {
-        forceCloudSync();
+        await forceCloudSync();
+        if (state.notif && state.lessonNotif && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          ensureStudyFlowPushSubscription().catch(error => {
+            console.warn('[Push] restore after leaving manual sync mode failed:', error);
+          });
+        }
       } else if (mode === 'manual') {
         setSyncStatus('offline', 'ручной режим');
       }
@@ -9393,6 +9425,11 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
       
       // 1. Пробуем снести данные в облаке (ТОЛЬКО если есть сеть, клиент и активный логин)
       if (sbClient && navigator.onLine) {
+        try {
+          await removeStudyFlowPushSubscription();
+        } catch (pushErr) {
+          console.warn('не удалось удалить push-подписку при сбросе:', pushErr);
+        }
         try {
           clearTimeout(cloudSyncTimer);
           cloudSyncTimer = null;
