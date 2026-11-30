@@ -2821,6 +2821,13 @@
             </div>
             <input type="checkbox" id="setNotif" onchange="toggleNotif(this.checked)" aria-labelledby="notifLabel" style="width:20px;height:20px;accent-color:var(--accent);flex-shrink:0;">
           </div>
+          <div class="settings-row" id="lessonNotifRow" hidden style="display:none;">
+            <div>
+              <div class="settings-item-title" id="lessonNotifLabel">пуши по урокам</div>
+              <div class="settings-item-desc">напоминания за 30, 15, 5 и 2 мин до начала или конца урока</div>
+            </div>
+            <input type="checkbox" id="setLessonNotif" onchange="toggleLessonNotif(this.checked)" aria-labelledby="lessonNotifLabel" style="width:20px;height:20px;accent-color:var(--accent);flex-shrink:0;">
+          </div>
           <div class="settings-row" id="aiSettingsGroup">
             <div>
               <div class="settings-item-title" id="aiDisabledLabel">отключить AI-функции</div>
@@ -3193,6 +3200,8 @@
     // ---------- Supabase ----------
     const SUPABASE_URL = 'https://lhdqptvqpvecoouxjnpw.supabase.co';
     const SUPABASE_KEY = 'sb_publishable_4hDZ3w1hYmQ1RCWu1Ge5ug_Q_n7bivL';
+    // Публичный VAPID-ключ для Web Push. Приватный ключ хранится только в Supabase Secrets.
+    const VAPID_PUBLIC_KEY = 'BIsR6MRvn3K3oiLwkr35VlwzzI0WMFffp0s5oiMFlipcWHfuYPuTa2heXeooTxmBJ-HDLWNzWKHHvYH4mha-Uo8';
     let sbClient = null;
     let isAuthenticated = false;
     let authActionPending = false;
@@ -3212,6 +3221,191 @@
         console.log('auth state change:', event, session ? 'logged in' : 'logged out');
         checkUser();
       });
+    }
+
+
+    // ---------- Web Push: регистрация устройства для фоновых напоминаний ----------
+    function pushBase64UrlToUint8Array(base64Url) {
+      const padding = '='.repeat((4 - base64Url.length % 4) % 4);
+      const base64 = (base64Url + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const raw = atob(base64);
+      const output = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) output[i] = raw.charCodeAt(i);
+      return output;
+    }
+
+    function pushArrayBufferToBase64Url(buffer) {
+      const bytes = new Uint8Array(buffer);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+    }
+
+    function isIOSPushDevice() {
+      return /iPad|iPhone|iPod/i.test(navigator.userAgent) ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    }
+
+    function isStudyFlowStandalone() {
+      return Boolean(
+        (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+        navigator.standalone === true
+      );
+    }
+
+    function studyFlowPushIssueText(reason) {
+      const messages = {
+        unsupported: 'этот браузер не поддерживает Web Push; локальные уведомления продолжат работать',
+        ios_install_required: 'на iPhone для фоновых пушей откройте StudyFlow с иконки, добавленной на экран «Домой»',
+        login_required: 'для уведомлений при закрытом приложении сначала войдите в аккаунт StudyFlow',
+        permission_required: 'разрешите системные уведомления в настройках браузера',
+        manual_sync: 'для фоновых напоминаний смените режим «только вручную»: серверу нужна актуальная копия расписания в облаке',
+        secure_context: 'Web Push работает только на HTTPS-сайте или localhost'
+      };
+      return messages[reason] || 'не удалось подключить фоновые уведомления';
+    }
+
+    async function persistStudyFlowPushSubscription(subscription, userId) {
+      const p256dhBuffer = subscription.getKey('p256dh');
+      const authBuffer = subscription.getKey('auth');
+      if (!p256dhBuffer || !authBuffer) {
+        throw new Error('браузер не вернул ключи push-подписки');
+      }
+
+      const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+      const row = {
+        user_id: userId,
+        endpoint: subscription.endpoint,
+        p256dh: pushArrayBufferToBase64Url(p256dhBuffer),
+        auth: pushArrayBufferToBase64Url(authBuffer),
+        timezone,
+        user_agent: String(navigator.userAgent || '').slice(0, 1024),
+        last_seen_at: new Date().toISOString()
+      };
+
+      const { error } = await sbClient
+        .from('push_subscriptions')
+        .upsert(row, { onConflict: 'endpoint' });
+      if (error) throw error;
+    }
+
+    async function ensureStudyFlowPushSubscription() {
+      if (!window.isSecureContext) return { ok: false, reason: 'secure_context' };
+      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+        return { ok: false, reason: 'unsupported' };
+      }
+      if (Notification.permission !== 'granted') {
+        return { ok: false, reason: 'permission_required' };
+      }
+      if (isIOSPushDevice() && !isStudyFlowStandalone()) {
+        return { ok: false, reason: 'ios_install_required' };
+      }
+      if (!sbClient) return { ok: false, reason: 'login_required' };
+      if (state.syncMode === 'manual') return { ok: false, reason: 'manual_sync' };
+
+      const { data: userData, error: userError } = await sbClient.auth.getUser();
+      if (userError) throw userError;
+      const user = userData && userData.user;
+      if (!user) return { ok: false, reason: 'login_required' };
+
+      const registration = await navigator.serviceWorker.ready;
+      if (!registration || !registration.pushManager) {
+        return { ok: false, reason: 'unsupported' };
+      }
+
+      const applicationServerKey = pushBase64UrlToUint8Array(VAPID_PUBLIC_KEY);
+      let subscription = await registration.pushManager.getSubscription();
+      let createdHere = false;
+
+      // If the server's public key was changed, renew the browser subscription.
+      if (subscription && subscription.options && subscription.options.applicationServerKey) {
+        const existingKey = new Uint8Array(subscription.options.applicationServerKey);
+        const expectedKey = applicationServerKey;
+        const sameKey = existingKey.length === expectedKey.length &&
+          existingKey.every((value, index) => value === expectedKey[index]);
+        if (!sameKey) {
+          await subscription.unsubscribe();
+          subscription = null;
+        }
+      }
+
+      if (!subscription) {
+        subscription = await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey
+        });
+        createdHere = true;
+      }
+
+      try {
+        await persistStudyFlowPushSubscription(subscription, user.id);
+      } catch (error) {
+        if (createdHere) {
+          try { await subscription.unsubscribe(); } catch (unsubscribeError) {
+            console.warn('[Push] could not roll back browser subscription:', unsubscribeError);
+          }
+        }
+        throw error;
+      }
+
+      return { ok: true, created: createdHere };
+    }
+
+    // На повторном входе обновляем запись существующей подписки, но не создаём
+    // новую без явного действия пользователя в настройках уведомлений.
+    async function refreshExistingStudyFlowPushSubscription() {
+      if (!state.notif || !state.lessonNotif || state.syncMode === 'manual' || !sbClient) return;
+      try {
+        if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+        const { data, error } = await sbClient.auth.getUser();
+        if (error || !data?.user) return;
+        const registration = await navigator.serviceWorker.ready;
+        const subscription = await registration.pushManager.getSubscription();
+        if (subscription) await persistStudyFlowPushSubscription(subscription, data.user.id);
+      } catch (error) {
+        console.warn('[Push] existing subscription refresh failed:', error);
+      }
+    }
+
+    async function removeStudyFlowPushSubscription() {
+      let registration = null;
+      let subscription = null;
+      try {
+        if ('serviceWorker' in navigator) {
+          registration = await navigator.serviceWorker.getRegistration();
+          if (registration?.pushManager) {
+            subscription = await registration.pushManager.getSubscription();
+          }
+        }
+      } catch (error) {
+        console.warn('[Push] could not read browser subscription:', error);
+      }
+      if (!subscription) return;
+
+      let databaseError = null;
+      try {
+        if (sbClient) {
+          const { data } = await sbClient.auth.getUser();
+          const user = data?.user;
+          if (user) {
+            const { error } = await sbClient
+              .from('push_subscriptions')
+              .delete()
+              .eq('endpoint', subscription.endpoint)
+              .eq('user_id', user.id);
+            if (error) databaseError = error;
+          }
+        }
+      } catch (error) {
+        databaseError = error;
+      }
+
+      // Даже если запись БД не удалилась, отписываем endpoint: сервер больше
+      // не сможет доставлять на это устройство, а устаревшая строка очистится.
+      try { await subscription.unsubscribe(); } catch (error) {
+        if (!databaseError) databaseError = error;
+      }
+      if (databaseError) throw databaseError;
     }
 
      // ---------- Supabase Auth ----------
@@ -3287,6 +3481,11 @@
       } catch (e) {}
       removeRaw('sf_last_synced_user');
       removeRaw('ep_sync_dirty');
+      try {
+        await removeStudyFlowPushSubscription();
+      } catch (pushError) {
+        console.warn('[Push] cleanup during sign-out failed:', pushError);
+      }
       await sbClient.auth.signOut();
       removeRaw('sf_last_synced_user');
       removeRaw('ep_sync_dirty');
@@ -3325,6 +3524,7 @@
         if (emailSpan) emailSpan.textContent = currentUser.email;
 
         await loadFromCloud(currentUser.id);
+        refreshExistingStudyFlowPushSubscription();
         updateAIFeatureVisibility();
         renderTasks();
       } else {
@@ -3353,6 +3553,7 @@
       if (c.ep_rest) state.rest = clamp(toInt(c.ep_rest, 5), 1, 60);
       if (c.ep_done !== undefined) state.doneTotal = Math.max(0, toInt(c.ep_done, 0));
       if (c.ep_notif !== undefined) state.notif = c.ep_notif === 'true';
+      if (c.ep_lesson_notif !== undefined) state.lessonNotif = c.ep_lesson_notif !== 'false';
       if (c.ep_welcomescreen !== undefined) state.welcomeShown = c.ep_welcomescreen === 'true';
       if (c.ep_autoarchive !== undefined) state.autoArchive = c.ep_autoarchive !== 'false';
       if (c.ep_ai_disabled !== undefined) state.aiDisabled = c.ep_ai_disabled === 'true';
@@ -3783,6 +3984,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
       doneTotal: 0,            // сколько задач выполнено всего (не зависит от очистки архива)
       focus: {},               // { 'YYYY-MM-DD': миллисекунды фокуса }
       notif: false,            // системные уведомления (push)
+      lessonNotif: true,       // пуши о начале и конце уроков (при включённых системных уведомлениях)
       welcomeShown: true,      // показывать приветствие при запуске
        autoArchive: true,       // автоархивация старых задач
        schedSaved: false,       // расписание сохранено — скрываем вкладку «график»
@@ -4223,12 +4425,55 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
     }
 
     // ---------- Системные уведомления ----------
+    function isLessonNotifActive() {
+      return Boolean(state.notif && state.lessonNotif);
+    }
+
+    function updateLessonNotifVisibility() {
+      const row = $('lessonNotifRow');
+      const cb = $('setLessonNotif');
+      const sysOn = Boolean(state.notif);
+      if (row) {
+        row.hidden = !sysOn;
+        row.style.display = sysOn ? 'flex' : 'none';
+      }
+      if (cb) {
+        cb.disabled = !sysOn;
+        cb.checked = sysOn && Boolean(state.lessonNotif);
+      }
+    }
+
+    async function toggleLessonNotif(en) {
+      if (!state.notif) {
+        updateLessonNotifVisibility();
+        return;
+      }
+      state.lessonNotif = Boolean(en);
+      updateLessonNotifVisibility();
+      save();
+      if (state.lessonNotif) {
+        checkLessonNotifications();
+        showToast('пуши по урокам включены', '🔔');
+        try {
+          const result = await ensureStudyFlowPushSubscription();
+          if (!result.ok) showToast(studyFlowPushIssueText(result.reason), '!');
+          else showToast('фоновые напоминания по урокам подключены', '🔔');
+        } catch (error) {
+          console.error('[Push] subscription setup failed:', error);
+          showToast('не удалось подключить фоновые пуши: ' + (error.message || 'ошибка Supabase'), '!');
+        }
+      } else {
+        showToast('пуши по урокам выключены');
+      }
+    }
+
     async function toggleNotif(en) {
       if (en) {
         if (!('Notification' in window)) {
           showToast('браузер не поддерживает системные уведомления', '!');
           $('setNotif').checked = false;
           state.notif = false;
+          updateLessonNotifVisibility();
           save();
           return;
         }
@@ -4237,16 +4482,36 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
           showToast('доступ к уведомлениям заблокирован в браузере', '!');
           $('setNotif').checked = false;
           state.notif = false;
+          updateLessonNotifVisibility();
           save();
           return;
         }
         state.notif = true;
+        updateLessonNotifVisibility();
         save();
         showToast('системные уведомления включены', '🔔');
         sendNotification('studyflow ❖', { body: 'уведомления успешно подключены!' });
+        checkLessonNotifications();
+
+        if (state.lessonNotif) {
+          try {
+            const result = await ensureStudyFlowPushSubscription();
+            if (!result.ok) showToast(studyFlowPushIssueText(result.reason), '!');
+            else showToast('фоновые напоминания по урокам подключены', '🔔');
+          } catch (error) {
+            console.error('[Push] subscription setup failed:', error);
+            showToast('не удалось подключить фоновые пуши: ' + (error.message || 'ошибка Supabase'), '!');
+          }
+        }
       } else {
         state.notif = false;
+        updateLessonNotifVisibility();
         save();
+        try {
+          await removeStudyFlowPushSubscription();
+        } catch (error) {
+          console.warn('[Push] unsubscribe failed:', error);
+        }
         showToast('уведомления выключены');
       }
     }
@@ -4501,6 +4766,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
          ep_rest: String(state.rest),
          ep_done: String(state.doneTotal),
          ep_notif: String(state.notif),
+         ep_lesson_notif: String(state.lessonNotif),
          ep_welcomescreen: String(state.welcomeShown),
          ep_autoarchive: String(state.autoArchive),
          ep_ai_disabled: String(state.aiDisabled),
@@ -5083,6 +5349,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
         state.archive.length
       );
       state.notif = readRaw('ep_notif') === 'true';
+      state.lessonNotif = readRaw('ep_lesson_notif') !== 'false';
       state.welcomeShown = readRaw('ep_welcomescreen') !== 'false';
       state.autoArchive = readRaw('ep_autoarchive') !== 'false';
        state.aiDisabled = readRaw('ep_ai_disabled') === 'true';
@@ -5432,6 +5699,93 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
         };
       }
       return null;
+    }
+
+    const LESSON_NOTIF_THRESHOLDS = [30, 15, 5, 2];
+    const LESSON_NOTIF_STORAGE_KEY = 'sf_lesson_notif_sent_v1';
+
+    function pluralMinutes(n) {
+      const m10 = n % 10, m100 = n % 100;
+      if (m10 === 1 && m100 !== 11) return `${n} минуту`;
+      if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return `${n} минуты`;
+      return `${n} минут`;
+    }
+
+    function readLessonNotifSent(todayStr) {
+      try {
+        const raw = safeSessionGet(LESSON_NOTIF_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        const prefix = `${todayStr}|`;
+        return new Set(Array.isArray(parsed) ? parsed.filter(k => typeof k === 'string' && k.startsWith(prefix)) : []);
+      } catch (e) {
+        return new Set();
+      }
+    }
+
+    function writeLessonNotifSent(sentSet) {
+      try {
+        safeSessionSet(LESSON_NOTIF_STORAGE_KEY, JSON.stringify([...sentSet].slice(-60)));
+      } catch (e) {}
+    }
+
+    function checkLessonNotifications(now = new Date()) {
+      if (!isLessonNotifActive()) return null;
+      const wd = now.getDay();
+      if (wd < 1 || wd > 5) return null;
+      const timed = (state.schedule[wd] || [])
+        .map(parseLessonEntry)
+        .filter(e => e.name && e.time && e.startMin >= 0 && e.endMin > e.startMin)
+        .sort((a, b) => a.startMin - b.startMin);
+      if (!timed.length) return null;
+
+      const todayStr = getLocalToday(now);
+      const nowMin = now.getHours() * 60 + now.getMinutes();
+      const sent = readLessonNotifSent(todayStr);
+
+      let event = null;
+      const current = timed.find(e => nowMin >= e.startMin && nowMin < e.endMin);
+      if (current) {
+        const minsLeft = current.endMin - nowMin;
+        if (LESSON_NOTIF_THRESHOLDS.includes(minsLeft)) {
+          const next = timed.find(e => e.startMin >= current.endMin);
+          const key = `${todayStr}|end|${current.startMin}|${current.endMin}|${minsLeft}|${current.name}`;
+          if (!sent.has(key)) {
+            event = {
+              key,
+              kind: 'end',
+              minutes: minsLeft,
+              lesson: current,
+              title: `До конца урока ${pluralMinutes(minsLeft)} ⏰`,
+              body: `${current.name} завершится в ${fmtDotTime(current.endMin)}` +
+                (next ? ` · далее: ${next.name}` : '')
+            };
+          }
+        }
+      } else {
+        const next = timed.find(e => e.startMin > nowMin);
+        if (next) {
+          const minsIn = next.startMin - nowMin;
+          if (LESSON_NOTIF_THRESHOLDS.includes(minsIn)) {
+            const key = `${todayStr}|start|${next.startMin}|${next.endMin}|${minsIn}|${next.name}`;
+            if (!sent.has(key)) {
+              event = {
+                key,
+                kind: 'start',
+                minutes: minsIn,
+                lesson: next,
+                title: `До начала урока ${pluralMinutes(minsIn)} 🔔`,
+                body: `${next.name} (${fmtDotTime(next.startMin)}–${fmtDotTime(next.endMin)})`
+              };
+            }
+          }
+        }
+      }
+
+      if (!event) return null;
+      sent.add(event.key);
+      writeLessonNotifSent(sent);
+      sendNotification(event.title, { body: event.body, tag: event.key });
+      return event;
     }
 
     function renderOverviewLessonBody(info) {
@@ -8153,6 +8507,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
       $('setSchoolEnd').value = state.schoolEnd || '13:15';
       $('autoTimeSettings').style.display = state.start === 'auto' ? 'flex' : 'none';
       if ($('setNotif')) $('setNotif').checked = state.notif;
+      updateLessonNotifVisibility();
       if ($('setShowWelcome')) $('setShowWelcome').checked = state.welcomeShown;
       if ($('setAIDisabled')) {
         $('setAIDisabled').checked = state.aiDisabled;
@@ -8197,6 +8552,11 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
         manual: 'только вручную'
       };
       showToast(`синхронизация: ${names[mode]}`);
+      if (mode === 'manual') {
+        removeStudyFlowPushSubscription().catch(error => {
+          console.warn('[Push] cleanup after manual sync mode failed:', error);
+        });
+      }
       if (isAuthenticated && mode !== 'manual') {
         forceCloudSync();
       } else if (mode === 'manual') {
@@ -8406,6 +8766,7 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
         schoolStart: state.schoolStart,
         schoolEnd: state.schoolEnd,
         notif: state.notif,
+        lessonNotif: state.lessonNotif,
         welcomeShown: state.welcomeShown,
         autoArchive: state.autoArchive,
         aiDisabled: state.aiDisabled,
@@ -8450,6 +8811,8 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
       if (d.schoolStart) state.schoolStart = d.schoolStart;
       if (d.schoolEnd) state.schoolEnd = d.schoolEnd;
       if (typeof d.notif === 'boolean') state.notif = d.notif;
+      if (typeof d.lessonNotif === 'boolean') state.lessonNotif = d.lessonNotif;
+      updateLessonNotifVisibility();
       if (typeof d.welcomeShown === 'boolean') state.welcomeShown = d.welcomeShown;
       if (typeof d.autoArchive === 'boolean') state.autoArchive = d.autoArchive;
       if (typeof d.aiDisabled === 'boolean') state.aiDisabled = d.aiDisabled;
@@ -9493,7 +9856,15 @@ function generateSmartRoutine(query = '', cycle = 1, comp = 'normal_comp') {
             && (state.schedLayout === 'vertical' || state.schedLayout === 'accordion')) {
           renderSchedule();
         }
-      }, 30000);
+        checkLessonNotifications();
+      }, 20000);
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          if ($('view-overview')?.classList.contains('active')) renderOverview();
+          checkLessonNotifications();
+        }
+      });
+      checkLessonNotifications();
             window.addEventListener('online', () => {
         checkAIAvailability();
         showToast('подключение к сети восстановлено', '🌐');
